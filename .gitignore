@@ -1,0 +1,509 @@
+import { useState, useEffect } from “react”;
+
+const SG_BASELINES = {
+tee: { 100: 2.9, 150: 3.05, 175: 3.15, 200: 3.25, 225: 3.35, 250: 3.5, 275: 3.62, 300: 3.72, 350: 3.87, 400: 4.02, 450: 4.15, 500: 4.3 },
+fairway: { 50: 2.6, 75: 2.75, 100: 2.88, 125: 3.0, 150: 3.12, 175: 3.25, 200: 3.4, 225: 3.55, 250: 3.7 },
+rough: { 50: 2.7, 75: 2.85, 100: 3.0, 125: 3.15, 150: 3.28, 175: 3.42, 200: 3.58 },
+bunker: { 10: 2.6, 20: 2.7, 30: 2.8, 50: 3.0, 75: 3.2, 100: 3.4 },
+recovery: { 10: 2.5, 20: 2.65, 30: 2.8, 50: 3.1, 75: 3.35 },
+green: { 1: 1.0, 2: 1.1, 3: 1.2, 5: 1.35, 7: 1.5, 10: 1.65, 15: 1.8, 20: 1.95, 25: 2.05, 30: 2.15 },
+};
+
+function getBaseline(lie, dist) {
+const table = SG_BASELINES[lie];
+if (!table) return 3;
+const keys = Object.keys(table).map(Number).sort((a, b) => a - b);
+if (dist <= keys[0]) return table[keys[0]];
+for (let i = 0; i < keys.length - 1; i++) {
+if (dist <= keys[i + 1]) {
+const lo = keys[i], hi = keys[i + 1];
+const t = (dist - lo) / (hi - lo);
+return table[lo] + t * (table[hi] - table[lo]);
+}
+}
+return table[keys[keys.length - 1]];
+}
+
+function calcSG(shots) {
+return shots.map((s, i) => {
+const before = getBaseline(s.lie, s.distance);
+const after = i + 1 < shots.length ? getBaseline(shots[i + 1].lie, shots[i + 1].distance) : 0;
+return parseFloat((before - after - 1).toFixed(3));
+});
+}
+
+const lieColors = { tee: “#22c55e”, fairway: “#16a34a”, rough: “#ca8a04”, bunker: “#f97316”, recovery: “#ef4444”, green: “#06b6d4” };
+const lieLabels = { tee: “티샷”, fairway: “페어웨이”, rough: “러프”, bunker: “벙커”, recovery: “리커버리”, green: “퍼팅” };
+const lieOptions = [“tee”, “fairway”, “rough”, “bunker”, “recovery”, “green”];
+const catLabels = [“드라이버”, “어프로치”, “숏게임”, “퍼팅”];
+const catKeys = [“tee”, “approach”, “around”, “putting”];
+
+const STORAGE_KEY = “golfsg-rounds-v1”;
+
+async function loadRounds() {
+try {
+const res = await window.storage.get(STORAGE_KEY);
+return res ? JSON.parse(res.value) : [];
+} catch {
+return [];
+}
+}
+
+async function saveRounds(rounds) {
+try {
+await window.storage.set(STORAGE_KEY, JSON.stringify(rounds));
+} catch (e) {
+console.error(“저장 실패:”, e);
+}
+}
+
+function SGBar({ value, max = 1.5 }) {
+const pct = Math.min(Math.abs(value) / max * 100, 100);
+return (
+<div style={{ height: 6, background: “#0a141e”, borderRadius: 3, overflow: “hidden” }}>
+<div style={{ width: `${pct}%`, height: “100%”, background: value >= 0 ? “#22c55e” : “#ef4444”, borderRadius: 3 }} />
+</div>
+);
+}
+
+function RadarChart({ data }) {
+const cx = 110, cy = 110, r = 78;
+const angles = catKeys.map((_, i) => (i / catKeys.length) * 2 * Math.PI - Math.PI / 2);
+const pts = catKeys.map((c, i) => {
+const val = data[c] ?? 0;
+const norm = Math.min(Math.max((val + 3) / 6, 0), 1);
+return [cx + r * norm * Math.cos(angles[i]), cy + r * norm * Math.sin(angles[i])];
+});
+return (
+<svg width={220} height={220} style={{ display: “block”, margin: “0 auto” }}>
+{[0.25, 0.5, 0.75, 1].map(s => (
+<polygon key={s} points={angles.map(a => `${cx + r * s * Math.cos(a)},${cy + r * s * Math.sin(a)}`).join(” “)} fill=“none” stroke=”#1e3a4a” strokeWidth={1} />
+))}
+{angles.map((a, i) => <line key={i} x1={cx} y1={cy} x2={cx + r * Math.cos(a)} y2={cy + r * Math.sin(a)} stroke=”#1e3a4a” strokeWidth={1} />)}
+<polygon points={pts.map(p => p.join(”,”)).join(” “)} fill=“rgba(14,165,233,0.2)” stroke=”#0ea5e9” strokeWidth={2} />
+{pts.map((p, i) => <circle key={i} cx={p[0]} cy={p[1]} r={4} fill="#0ea5e9" />)}
+{angles.map((a, i) => (
+<text key={i} x={cx + (r + 18) * Math.cos(a)} y={cy + (r + 18) * Math.sin(a)}
+textAnchor=“middle” dominantBaseline=“middle” fill=”#9fc8e0” fontSize={11} fontFamily=”‘Noto Sans KR’,sans-serif”>
+{catLabels[i]}
+</text>
+))}
+</svg>
+);
+}
+
+function HoleModal({ hole, onSave, onClose }) {
+const [par, setPar] = useState(hole?.par || 4);
+const [shots, setShots] = useState(hole?.shots?.length ? hole.shots : [{ lie: “tee”, distance: 300, note: “” }]);
+
+const sgArr = calcSG(shots);
+const totalSG = sgArr.reduce((a, b) => a + b, 0);
+
+const addShot = () => setShots([…shots, { lie: “fairway”, distance: 30, note: “” }]);
+const removeShot = i => setShots(shots.filter((_, idx) => idx !== i));
+const update = (i, f, v) => setShots(shots.map((s, idx) => idx === i ? { …s, [f]: v } : s));
+
+return (
+<div style={{ position: “fixed”, inset: 0, background: “rgba(0,10,20,0.88)”, zIndex: 1000, display: “flex”, alignItems: “center”, justifyContent: “center”, padding: 12 }}>
+<div style={{ background: “#0f1923”, border: “1px solid #1e3a4a”, borderRadius: 18, width: “100%”, maxWidth: 560, maxHeight: “92vh”, overflowY: “auto”, padding: “22px 18px” }}>
+<div style={{ display: “flex”, justifyContent: “space-between”, alignItems: “center”, marginBottom: 16 }}>
+<h2 style={{ color: “#e2f4ff”, fontSize: 19, fontFamily: “‘DM Serif Display’,serif”, margin: 0 }}>홀 {hole?.holeNum} 샷 입력</h2>
+<button onClick={onClose} style={{ background: “none”, border: “none”, color: “#5b8fa8”, fontSize: 22, cursor: “pointer” }}>✕</button>
+</div>
+
+```
+    <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+      {[3, 4, 5].map(p => (
+        <button key={p} onClick={() => setPar(p)}
+          style={{ flex: 1, padding: "9px 0", borderRadius: 9, border: "1.5px solid", borderColor: par === p ? "#22d3ee" : "#1e3a4a", background: par === p ? "rgba(34,211,238,0.12)" : "transparent", color: par === p ? "#22d3ee" : "#5b8fa8", fontWeight: 700, cursor: "pointer", fontSize: 15 }}>
+          파{p}
+        </button>
+      ))}
+    </div>
+
+    {shots.map((s, i) => (
+      <div key={i} style={{ background: "#0a141e", borderRadius: 10, padding: "11px 12px", marginBottom: 8, border: `1.5px solid ${lieColors[s.lie]}33` }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ color: "#5b8fa8", fontSize: 12, fontWeight: 700, minWidth: 22 }}>#{i + 1}</span>
+          <select value={s.lie} onChange={e => update(i, "lie", e.target.value)}
+            style={{ background: "#0f1923", border: `1.5px solid ${lieColors[s.lie]}`, color: lieColors[s.lie], borderRadius: 7, padding: "5px 7px", fontSize: 13, fontWeight: 700 }}>
+            {lieOptions.map(l => <option key={l} value={l}>{lieLabels[l]}</option>)}
+          </select>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <input type="number" value={s.distance} min={1} max={600} inputMode="numeric"
+              onChange={e => update(i, "distance", Number(e.target.value))}
+              style={{ width: 66, background: "#0a141e", border: "1px solid #1e3a4a", color: "#e2f4ff", borderRadius: 7, padding: "5px 7px", fontSize: 14 }} />
+            <span style={{ color: "#5b8fa8", fontSize: 12 }}>{s.lie === "green" ? "ft" : "m"}</span>
+          </div>
+          <input placeholder="클럽/메모" value={s.note} onChange={e => update(i, "note", e.target.value)}
+            style={{ flex: 1, minWidth: 60, background: "#0a141e", border: "1px solid #1e3a4a", color: "#9fc8e0", borderRadius: 7, padding: "5px 7px", fontSize: 12 }} />
+          <span style={{ color: sgArr[i] >= 0 ? "#22c55e" : "#ef4444", fontWeight: 700, fontSize: 13, minWidth: 46, textAlign: "right" }}>
+            {sgArr[i] >= 0 ? "+" : ""}{sgArr[i]?.toFixed(2)}
+          </span>
+          {shots.length > 1 && <button onClick={() => removeShot(i)} style={{ background: "none", border: "none", color: "#ef4444", cursor: "pointer", fontSize: 15 }}>✕</button>}
+        </div>
+      </div>
+    ))}
+
+    <button onClick={addShot}
+      style={{ width: "100%", padding: "9px 0", borderRadius: 9, border: "1.5px dashed #1e3a4a", background: "transparent", color: "#5b8fa8", cursor: "pointer", fontSize: 14, marginBottom: 14 }}>
+      + 샷 추가
+    </button>
+
+    <div style={{ background: "#0a141e", borderRadius: 10, padding: "11px 14px", marginBottom: 14, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <div>
+        <div style={{ fontSize: 11, color: "#5b8fa8", marginBottom: 2 }}>타수 / 파</div>
+        <div style={{ color: "#e2f4ff", fontWeight: 700 }}>{shots.length} / {par} <span style={{ color: shots.length - par > 0 ? "#ef4444" : shots.length - par < 0 ? "#22c55e" : "#9fc8e0" }}>({shots.length - par >= 0 ? "+" : ""}{shots.length - par})</span></div>
+      </div>
+      <div style={{ textAlign: "right" }}>
+        <div style={{ fontSize: 11, color: "#5b8fa8", marginBottom: 2 }}>SG 합계</div>
+        <div style={{ color: totalSG >= 0 ? "#22c55e" : "#ef4444", fontWeight: 800, fontSize: 20, fontFamily: "'DM Serif Display',serif" }}>
+          {totalSG >= 0 ? "+" : ""}{totalSG.toFixed(2)}
+        </div>
+      </div>
+    </div>
+
+    <button onClick={() => onSave({ holeNum: hole.holeNum, par, shots, sgArr, totalSG, strokes: shots.length })}
+      style={{ width: "100%", padding: "12px 0", borderRadius: 10, background: "linear-gradient(135deg,#0ea5e9,#0284c7)", color: "#fff", fontWeight: 700, fontSize: 16, border: "none", cursor: "pointer" }}>
+      💾 저장
+    </button>
+  </div>
+</div>
+```
+
+);
+}
+
+function sgByCategory(round) {
+let tee = 0, approach = 0, around = 0, putting = 0;
+round.holes.forEach(h => {
+h.shots.forEach((s, i) => {
+const sg = h.sgArr?.[i] ?? 0;
+if (s.lie === “tee”) tee += sg;
+else if (s.lie === “green”) putting += sg;
+else if (s.distance > 30) approach += sg;
+else around += sg;
+});
+});
+return { tee: +tee.toFixed(2), approach: +approach.toFixed(2), around: +around.toFixed(2), putting: +putting.toFixed(2) };
+}
+const totalSGRound = r => +r.holes.reduce((a, h) => a + (h.totalSG || 0), 0).toFixed(2);
+const totalStrokes = r => r.holes.reduce((a, h) => a + (h.strokes || 0), 0);
+const totalPar = r => r.holes.reduce((a, h) => a + (h.par || 0), 0);
+const sgStyle = v => ({ color: v >= 0 ? “#22c55e” : “#ef4444”, fontWeight: 700 });
+
+export default function App() {
+const [rounds, setRounds] = useState([]);
+const [loading, setLoading] = useState(true);
+const [activeRound, setActiveRound] = useState(null);
+const [editHole, setEditHole] = useState(null);
+const [view, setView] = useState(“dashboard”);
+const [roundName, setRoundName] = useState(””);
+const [showNewRound, setShowNewRound] = useState(false);
+const [saveStatus, setSaveStatus] = useState(””);
+
+useEffect(() => {
+loadRounds().then(data => { setRounds(data); setLoading(false); });
+}, []);
+
+useEffect(() => {
+if (!loading) {
+saveRounds(rounds).then(() => {
+setSaveStatus(“저장됨 ✓”);
+setTimeout(() => setSaveStatus(””), 2000);
+});
+}
+}, [rounds]);
+
+const createRound = () => {
+const name = roundName.trim() || `라운드 ${rounds.length + 1}`;
+const r = {
+id: Date.now(), name,
+date: new Date().toLocaleDateString(“ko-KR”),
+holes: Array.from({ length: 18 }, (_, i) => ({ holeNum: i + 1, par: 4, shots: [], sgArr: [], totalSG: 0, strokes: 0 })),
+};
+setRounds([…rounds, r]);
+setActiveRound(r);
+setView(“round”);
+setShowNewRound(false);
+setRoundName(””);
+};
+
+const deleteRound = (id, e) => {
+e.stopPropagation();
+if (window.confirm(“이 라운드를 삭제할까요?”)) setRounds(rounds.filter(r => r.id !== id));
+};
+
+const saveHole = (holeData) => {
+const updated = { …activeRound, holes: activeRound.holes.map(h => h.holeNum === holeData.holeNum ? holeData : h) };
+setActiveRound(updated);
+setRounds(rounds.map(r => r.id === updated.id ? updated : r));
+setEditHole(null);
+};
+
+if (loading) return (
+<div style={{ minHeight: “100vh”, background: “#070d14”, display: “flex”, alignItems: “center”, justifyContent: “center”, color: “#5b8fa8”, fontFamily: “‘Noto Sans KR’,sans-serif” }}>
+<div style={{ textAlign: “center” }}><div style={{ fontSize: 36, marginBottom: 12 }}>⛳</div><div>데이터 불러오는 중…</div></div>
+</div>
+);
+
+return (
+<div style={{ minHeight: “100vh”, background: “#070d14”, fontFamily: “‘Noto Sans KR’,sans-serif”, color: “#e2f4ff” }}>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=Noto+Sans+KR:wght@400;500;700&display=swap" rel="stylesheet" />
+
+```
+  {/* Header */}
+  <div style={{ background: "#0a1520", borderBottom: "1px solid #1e3a4a", padding: "12px 16px", display: "flex", alignItems: "center", gap: 12, position: "sticky", top: 0, zIndex: 100 }}>
+    <div style={{ width: 34, height: 34, borderRadius: "50%", background: "linear-gradient(135deg,#0ea5e9,#0284c7)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 17 }}>⛳</div>
+    <div>
+      <div style={{ fontFamily: "'DM Serif Display',serif", fontSize: 18 }}>GolfSG Pro</div>
+      <div style={{ fontSize: 10, color: "#5b8fa8" }}>Stroke Gained Analyzer</div>
+    </div>
+    <div style={{ flex: 1 }} />
+    {saveStatus && <div style={{ fontSize: 11, color: "#22c55e", fontWeight: 700 }}>{saveStatus}</div>}
+    <div style={{ display: "flex", gap: 5 }}>
+      {["dashboard", "rounds"].map(v => (
+        <button key={v} onClick={() => { setView(v); setActiveRound(null); }}
+          style={{ padding: "6px 12px", borderRadius: 8, border: "1.5px solid", borderColor: view === v && !activeRound ? "#0ea5e9" : "#1e3a4a", background: view === v && !activeRound ? "rgba(14,165,233,0.15)" : "transparent", color: view === v && !activeRound ? "#0ea5e9" : "#5b8fa8", fontSize: 13, cursor: "pointer", fontWeight: 600 }}>
+          {v === "dashboard" ? "홈" : "라운드"}
+        </button>
+      ))}
+    </div>
+  </div>
+
+  <div style={{ maxWidth: 860, margin: "0 auto", padding: "18px 14px" }}>
+
+    {/* ── DASHBOARD ── */}
+    {view === "dashboard" && (
+      <div>
+        <div style={{ fontFamily: "'DM Serif Display',serif", fontSize: 22, marginBottom: 16 }}>대시보드</div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 10, marginBottom: 18 }}>
+          {[
+            { label: "총 라운드", value: rounds.length, unit: "회" },
+            { label: "평균 SG", value: rounds.length ? (rounds.reduce((a, r) => a + totalSGRound(r), 0) / rounds.length).toFixed(2) : "-" },
+            { label: "최고 SG", value: rounds.length ? Math.max(...rounds.map(totalSGRound)).toFixed(2) : "-" },
+          ].map((s, i) => (
+            <div key={i} style={{ background: "#0a141e", borderRadius: 12, padding: "14px 12px", border: "1px solid #1e3a4a" }}>
+              <div style={{ color: "#5b8fa8", fontSize: 11, marginBottom: 4 }}>{s.label}</div>
+              <div style={{ fontSize: 22, fontWeight: 800, fontFamily: "'DM Serif Display',serif" }}>{s.value}<span style={{ fontSize: 11, color: "#5b8fa8" }}>{s.unit}</span></div>
+            </div>
+          ))}
+        </div>
+
+        {rounds.length > 0 ? (
+          <>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 18 }}>
+              <div style={{ background: "#0a141e", borderRadius: 12, padding: 16, border: "1px solid #1e3a4a" }}>
+                <div style={{ fontSize: 13, color: "#9fc8e0", marginBottom: 12, fontWeight: 700 }}>전체 평균 레이더</div>
+                {(() => {
+                  const avg = { tee: 0, approach: 0, around: 0, putting: 0 };
+                  rounds.forEach(r => { const s = sgByCategory(r); catKeys.forEach(c => avg[c] += s[c]); });
+                  catKeys.forEach(c => avg[c] = +(avg[c] / rounds.length).toFixed(2));
+                  return <RadarChart data={avg} />;
+                })()}
+              </div>
+              <div style={{ background: "#0a141e", borderRadius: 12, padding: 16, border: "1px solid #1e3a4a" }}>
+                <div style={{ fontSize: 13, color: "#9fc8e0", marginBottom: 12, fontWeight: 700 }}>카테고리 평균</div>
+                {catKeys.map((c, i) => {
+                  const avg = rounds.reduce((a, r) => a + (sgByCategory(r)[c] ?? 0), 0) / rounds.length;
+                  return (
+                    <div key={c} style={{ marginBottom: 12 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
+                        <span style={{ color: "#9fc8e0", fontSize: 12 }}>{catLabels[i]}</span>
+                        <span style={sgStyle(avg)}>{avg >= 0 ? "+" : ""}{avg.toFixed(2)}</span>
+                      </div>
+                      <SGBar value={avg} />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div style={{ fontFamily: "'DM Serif Display',serif", fontSize: 16, marginBottom: 10 }}>최근 라운드</div>
+            {[...rounds].reverse().slice(0, 5).map(r => {
+              const sg = sgByCategory(r); const ts = totalSGRound(r);
+              const st = totalStrokes(r); const tp = totalPar(r);
+              return (
+                <div key={r.id} onClick={() => { setActiveRound(r); setView("round"); }}
+                  style={{ background: "#0a141e", borderRadius: 11, padding: "13px 14px", border: "1px solid #1e3a4a", marginBottom: 8, cursor: "pointer" }}
+                  onMouseEnter={e => e.currentTarget.style.borderColor = "#0ea5e9"}
+                  onMouseLeave={e => e.currentTarget.style.borderColor = "#1e3a4a"}>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                    <div>
+                      <span style={{ fontWeight: 700 }}>{r.name}</span>
+                      <span style={{ fontSize: 11, color: "#5b8fa8", marginLeft: 8 }}>{r.date}{st > 0 ? ` · ${st}타 (${st - tp >= 0 ? "+" : ""}${st - tp})` : ""}</span>
+                    </div>
+                    <span style={{ ...sgStyle(ts), fontSize: 18, fontFamily: "'DM Serif Display',serif" }}>{ts >= 0 ? "+" : ""}{ts}</span>
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    {catKeys.map((c, i) => (
+                      <div key={c} style={{ flex: 1, textAlign: "center", background: "#070d14", borderRadius: 6, padding: "5px 3px" }}>
+                        <div style={{ fontSize: 10, color: "#5b8fa8" }}>{catLabels[i]}</div>
+                        <div style={{ ...sgStyle(sg[c]), fontSize: 12 }}>{sg[c] >= 0 ? "+" : ""}{sg[c]}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </>
+        ) : (
+          <div style={{ textAlign: "center", padding: "60px 20px", color: "#5b8fa8" }}>
+            <div style={{ fontSize: 48, marginBottom: 12 }}>⛳</div>
+            <div style={{ fontSize: 18, fontFamily: "'DM Serif Display',serif", color: "#9fc8e0", marginBottom: 8 }}>라운드를 시작해보세요</div>
+            <div style={{ fontSize: 13, marginBottom: 20 }}>샷 데이터를 입력하면 스트로크게인드를 분석해드립니다</div>
+            <button onClick={() => { setView("rounds"); setShowNewRound(true); }}
+              style={{ padding: "11px 24px", borderRadius: 10, background: "linear-gradient(135deg,#0ea5e9,#0284c7)", color: "#fff", fontWeight: 700, border: "none", cursor: "pointer", fontSize: 15 }}>
+              + 새 라운드 만들기
+            </button>
+          </div>
+        )}
+      </div>
+    )}
+
+    {/* ── ROUNDS LIST ── */}
+    {view === "rounds" && !activeRound && (
+      <div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+          <div style={{ fontFamily: "'DM Serif Display',serif", fontSize: 22 }}>라운드 목록</div>
+          <button onClick={() => setShowNewRound(true)}
+            style={{ padding: "9px 16px", borderRadius: 10, background: "linear-gradient(135deg,#0ea5e9,#0284c7)", color: "#fff", fontWeight: 700, border: "none", cursor: "pointer", fontSize: 14 }}>
+            + 새 라운드
+          </button>
+        </div>
+        {showNewRound && (
+          <div style={{ background: "#0a141e", borderRadius: 12, padding: 14, border: "1px solid #1e3a4a", marginBottom: 12, display: "flex", gap: 8 }}>
+            <input value={roundName} onChange={e => setRoundName(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && createRound()}
+              placeholder="라운드 이름 (예: 한강CC 1R)"
+              style={{ flex: 1, background: "#070d14", border: "1px solid #1e3a4a", color: "#e2f4ff", borderRadius: 8, padding: "9px 12px", fontSize: 14 }} />
+            <button onClick={createRound} style={{ padding: "9px 16px", borderRadius: 8, background: "#0ea5e9", color: "#fff", fontWeight: 700, border: "none", cursor: "pointer" }}>생성</button>
+            <button onClick={() => setShowNewRound(false)} style={{ padding: "9px 12px", borderRadius: 8, background: "transparent", border: "1px solid #1e3a4a", color: "#5b8fa8", cursor: "pointer" }}>취소</button>
+          </div>
+        )}
+        {rounds.length === 0 ? (
+          <div style={{ textAlign: "center", padding: "40px", color: "#5b8fa8", fontSize: 14 }}>아직 라운드가 없습니다.</div>
+        ) : [...rounds].reverse().map(r => {
+          const sg = sgByCategory(r); const ts = totalSGRound(r);
+          const st = totalStrokes(r); const tp = totalPar(r);
+          return (
+            <div key={r.id} onClick={() => setActiveRound(r)}
+              style={{ background: "#0a141e", borderRadius: 12, padding: "14px 15px", border: "1px solid #1e3a4a", marginBottom: 10, cursor: "pointer" }}
+              onMouseEnter={e => e.currentTarget.style.borderColor = "#0ea5e9"}
+              onMouseLeave={e => e.currentTarget.style.borderColor = "#1e3a4a"}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 15 }}>{r.name}</div>
+                  <div style={{ fontSize: 11, color: "#5b8fa8" }}>{r.date}{st > 0 ? ` · ${st}타 (${st - tp >= 0 ? "+" : ""}${st - tp})` : " · 미완료"}</div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ textAlign: "right" }}>
+                    <div style={{ ...sgStyle(ts), fontSize: 20, fontFamily: "'DM Serif Display',serif" }}>{ts >= 0 ? "+" : ""}{ts}</div>
+                    <div style={{ fontSize: 10, color: "#5b8fa8" }}>Total SG</div>
+                  </div>
+                  <button onClick={e => deleteRound(r.id, e)} style={{ background: "none", border: "none", color: "#3d5a70", cursor: "pointer", fontSize: 15, padding: 4 }}>🗑</button>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 7 }}>
+                {catKeys.map((c, i) => (
+                  <div key={c} style={{ flex: 1, textAlign: "center", background: "#070d14", borderRadius: 7, padding: "6px 3px" }}>
+                    <div style={{ fontSize: 10, color: "#5b8fa8", marginBottom: 2 }}>{catLabels[i]}</div>
+                    <div style={{ ...sgStyle(sg[c]), fontSize: 12 }}>{sg[c] >= 0 ? "+" : ""}{sg[c]}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    )}
+
+    {/* ── ROUND DETAIL ── */}
+    {activeRound && (
+      <div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+          <button onClick={() => { setView("rounds"); setActiveRound(null); }}
+            style={{ background: "none", border: "none", color: "#5b8fa8", cursor: "pointer", fontSize: 22 }}>←</button>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontFamily: "'DM Serif Display',serif", fontSize: 19 }}>{activeRound.name}</div>
+            <div style={{ fontSize: 11, color: "#5b8fa8" }}>{activeRound.date}</div>
+          </div>
+          <div style={{ textAlign: "right" }}>
+            <div style={{ ...sgStyle(totalSGRound(activeRound)), fontSize: 22, fontFamily: "'DM Serif Display',serif" }}>
+              {totalSGRound(activeRound) >= 0 ? "+" : ""}{totalSGRound(activeRound)}
+            </div>
+            <div style={{ fontSize: 11, color: "#5b8fa8" }}>
+              {totalStrokes(activeRound) > 0 ? `${totalStrokes(activeRound)}타 / 파${totalPar(activeRound)}` : "미입력"}
+            </div>
+          </div>
+        </div>
+
+        {totalStrokes(activeRound) > 0 && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 16 }}>
+            <div style={{ background: "#0a141e", borderRadius: 12, padding: 15, border: "1px solid #1e3a4a" }}>
+              <div style={{ fontSize: 13, color: "#9fc8e0", marginBottom: 11, fontWeight: 700 }}>SG 분석</div>
+              {catKeys.map((c, i) => {
+                const sg = sgByCategory(activeRound);
+                return (
+                  <div key={c} style={{ marginBottom: 11 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
+                      <span style={{ fontSize: 12, color: "#5b8fa8" }}>{catLabels[i]}</span>
+                      <span style={sgStyle(sg[c])}>{sg[c] >= 0 ? "+" : ""}{sg[c]}</span>
+                    </div>
+                    <SGBar value={sg[c]} />
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ background: "#0a141e", borderRadius: 12, padding: 15, border: "1px solid #1e3a4a" }}>
+              <div style={{ fontSize: 13, color: "#9fc8e0", marginBottom: 6, fontWeight: 700 }}>레이더</div>
+              <RadarChart data={sgByCategory(activeRound)} />
+            </div>
+          </div>
+        )}
+
+        {/* Progress */}
+        <div style={{ background: "#0a141e", borderRadius: 10, padding: "10px 14px", marginBottom: 12, border: "1px solid #1e3a4a" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#5b8fa8", marginBottom: 5 }}>
+            <span>진행도</span>
+            <span>{activeRound.holes.filter(h => h.shots.length > 0).length} / 18 홀</span>
+          </div>
+          <div style={{ height: 6, background: "#070d14", borderRadius: 3 }}>
+            <div style={{ width: `${activeRound.holes.filter(h => h.shots.length > 0).length / 18 * 100}%`, height: "100%", background: "linear-gradient(90deg,#0ea5e9,#22c55e)", borderRadius: 3, transition: "width 0.4s" }} />
+          </div>
+        </div>
+
+        {/* Hole grid */}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(6,1fr)", gap: 7 }}>
+          {activeRound.holes.map(h => {
+            const filled = h.shots.length > 0;
+            const diff = h.strokes - h.par;
+            return (
+              <div key={h.holeNum} onClick={() => setEditHole(h)}
+                style={{ background: filled ? "#0a141e" : "#070d14", borderRadius: 10, padding: "10px 4px", textAlign: "center", border: `1.5px solid ${filled ? (h.totalSG >= 0 ? "#166534" : "#7f1d1d") : "#1e3a4a"}`, cursor: "pointer", transition: "border-color 0.15s" }}
+                onMouseEnter={e => e.currentTarget.style.borderColor = "#0ea5e9"}
+                onMouseLeave={e => e.currentTarget.style.borderColor = filled ? (h.totalSG >= 0 ? "#166534" : "#7f1d1d") : "#1e3a4a"}>
+                <div style={{ fontSize: 10, color: "#5b8fa8", marginBottom: 2 }}>홀{h.holeNum}</div>
+                <div style={{ fontSize: 10, color: "#5b8fa8", marginBottom: 4 }}>P{h.par}</div>
+                {filled ? (
+                  <>
+                    <div style={{ fontSize: 18, fontWeight: 800, fontFamily: "'DM Serif Display',serif", color: diff < 0 ? "#22c55e" : diff === 0 ? "#9fc8e0" : "#ef4444", lineHeight: 1 }}>{h.strokes}</div>
+                    <div style={{ fontSize: 10, fontWeight: 700, marginTop: 3, color: h.totalSG >= 0 ? "#22c55e" : "#ef4444" }}>{h.totalSG >= 0 ? "+" : ""}{h.totalSG.toFixed(1)}</div>
+                  </>
+                ) : (
+                  <div style={{ fontSize: 20, color: "#1e3a4a" }}>+</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    )}
+  </div>
+
+  {editHole && <HoleModal hole={editHole} onSave={saveHole} onClose={() => setEditHole(null)} />}
+</div>
+```
+
+);
+}
